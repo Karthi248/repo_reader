@@ -1,5 +1,6 @@
 """Fetch the history of a public GitHub repo (commits, issues, PRs, README)
-and turn each item into a small text chunk that can be embedded."""
+and turn each item into a small text chunk that can be embedded.
+Every commit, issue and PR keeps its full date and time (UTC)."""
 import os
 import re
 import requests
@@ -70,8 +71,13 @@ def _paged(path, limit, extra=None):
     return items[:limit]
 
 
+def _when(iso):
+    """'2026-12-19T10:15:00Z' -> '2026-12-19 at 10:15 UTC'"""
+    return f"{iso[:10]} at {iso[11:16]} UTC"
+
+
 def load_repo(owner, repo, max_commits=300, max_issues=300):
-    """Return a list of chunks: {id, type, title, text, url}."""
+    """Return a list of chunks: {id, type, title, text, url, date}."""
     chunks = []
 
     # 1. Commits
@@ -79,14 +85,15 @@ def load_repo(owner, repo, max_commits=300, max_issues=300):
         sha = c["sha"][:7]
         info = c["commit"]
         author = (c.get("author") or {}).get("login") or info["author"]["name"]
-        date = info["author"]["date"][:10]
+        iso = (info.get("committer") or info["author"])["date"]
         message = info["message"].strip()
         chunks.append({
             "id": f"commit {sha}",
             "type": "commit",
             "title": message.splitlines()[0][:100] if message else sha,
-            "text": f"Commit {sha} by {author} on {date}\n{message}"[:MAX_CHARS],
+            "text": f"Commit {sha} by {author}, committed on {_when(iso)}\n{message}"[:MAX_CHARS],
             "url": c["html_url"],
+            "date": iso,
         })
 
     # 2. Issues and pull requests (GitHub returns both from this endpoint)
@@ -95,18 +102,23 @@ def load_repo(owner, repo, max_commits=300, max_issues=300):
         kind = "Pull request" if is_pr else "Issue"
         labels = ", ".join(label["name"] for label in i.get("labels", []))
         body = (i.get("body") or "").strip()
-        text = (
+        header = (
             f"{kind} #{i['number']}: {i['title']} [{i['state']}] "
-            f"opened by {i['user']['login']} on {i['created_at'][:10]}\n"
-            + (f"Labels: {labels}\n" if labels else "")
-            + body
+            f"opened by {i['user']['login']} on {_when(i['created_at'])}"
         )
+        if i.get("closed_at"):
+            header += f", closed on {_when(i['closed_at'])}"
+        merged = (i.get("pull_request") or {}).get("merged_at")
+        if merged:
+            header += f", merged on {_when(merged)}"
+        text = header + "\n" + (f"Labels: {labels}\n" if labels else "") + body
         chunks.append({
             "id": f"{'PR' if is_pr else 'issue'} #{i['number']}",
             "type": "pr" if is_pr else "issue",
             "title": i["title"][:100],
             "text": text[:MAX_CHARS],
             "url": i["html_url"],
+            "date": i["created_at"],
         })
 
     # 3. README (split into pieces)
@@ -123,6 +135,7 @@ def load_repo(owner, repo, max_commits=300, max_issues=300):
                 "title": "README",
                 "text": f"README of {owner}/{repo} (part {n})\n{piece}",
                 "url": f"https://github.com/{owner}/{repo}#readme",
+                "date": "",
             })
 
     return chunks
