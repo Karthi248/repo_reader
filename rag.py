@@ -10,7 +10,7 @@ from google.genai import types
 load_dotenv()
 
 EMBED_MODEL = "gemini-embedding-001"
-CHAT_MODEL = "gemini-2.5-flash"
+CHAT_MODEL = "gemini-3.5-flash-lite"
 DIMS = 768          # smaller vectors = faster and lighter
 BATCH = 50          # chunks per embedding request
 CACHE_DIR = ".cache"
@@ -123,6 +123,6 @@ def answer(question, hits, history):
     res = client().models.generate_content(
         model=CHAT_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM, temperature=0.0),
+        config=types.GenerateContentConfig(system_instruction=SYSTEM),
     )
     return res.text or "I couldn't generate an answer. Please try again."
