@@ -1,12 +1,20 @@
-"""Fetch the history of a public GitHub repo (commits, issues, PRs, README)
-and turn each item into a small text chunk that can be embedded.
-Every commit, issue and PR keeps its full date and time (UTC)."""
+"""Fetch a public GitHub repo's history FAST (requests run in parallel).
+Returns every commit with its changed files and code changes, plus
+issue / pull request / README chunks for the chat."""
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 
 API = "https://api.github.com"
-MAX_CHARS = 2000  # keep every chunk small enough to embed
+MAX_CHARS = 2000      # max size of an issue/README chunk
+MAX_COMMITS = 100     # newest commits shown in the story
+MAX_ISSUES = 200      # newest issues + PRs loaded
+PATCH_CHARS = 1800    # code-change text kept per file
+MAX_FILES = 12        # files kept per commit
+WORKERS = 8           # parallel GitHub requests
+NO_TOKEN_DETAILS = 40  # without a token GitHub allows only 60 requests/hour
 
 
 class GitHubError(Exception):
@@ -29,7 +37,7 @@ def parse_repo(url: str):
 def _headers(raw=False):
     headers = {
         "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
-        "User-Agent": "repo-history-chat",
+        "User-Agent": "repo-story",
     }
     token = os.getenv("GITHUB_TOKEN")
     if token:
@@ -76,35 +84,47 @@ def _when(iso):
     return f"{iso[:10]} at {iso[11:16]} UTC"
 
 
-def load_repo(owner, repo, max_commits=300, max_issues=300):
-    """Return a list of chunks: {id, type, title, text, url, date}."""
-    chunks = []
-
-    # 1. Commits
-    for c in _paged(f"/repos/{owner}/{repo}/commits", max_commits):
-        sha = c["sha"][:7]
-        info = c["commit"]
-        author = (c.get("author") or {}).get("login") or info["author"]["name"]
-        iso = (info.get("committer") or info["author"])["date"]
-        message = info["message"].strip()
-        chunks.append({
-            "id": f"commit {sha}",
-            "type": "commit",
-            "title": message.splitlines()[0][:100] if message else sha,
-            "text": f"Commit {sha} by {author}, committed on {_when(iso)}\n{message}"[:MAX_CHARS],
-            "url": c["html_url"],
-            "date": iso,
+def _commit_detail(owner, repo, sha):
+    """Changed files + code changes (diff text) of one commit, or None."""
+    try:
+        data = _get(f"/repos/{owner}/{repo}/commits/{sha}").json()
+    except (GitHubError, requests.RequestException):
+        return None
+    files = []
+    for f in data.get("files", [])[:MAX_FILES]:
+        files.append({
+            "name": f["filename"],
+            "status": f.get("status", "modified"),
+            "add": f.get("additions", 0),
+            "del": f.get("deletions", 0),
+            "prev": f.get("previous_filename", ""),
+            "patch": (f.get("patch") or "")[:PATCH_CHARS],
         })
+    stats = data.get("stats", {})
+    return {
+        "files": files,
+        "n_files": len(data.get("files", [])),
+        "add": stats.get("additions", 0),
+        "del": stats.get("deletions", 0),
+    }
 
-    # 2. Issues and pull requests (GitHub returns both from this endpoint)
-    for i in _paged(f"/repos/{owner}/{repo}/issues", max_issues, {"state": "all"}):
+
+def _issues_and_readme(owner, repo):
+    """Issue, PR and README chunks for the chat (optional extras)."""
+    chunks = []
+    try:
+        issues = _paged(f"/repos/{owner}/{repo}/issues", MAX_ISSUES, {"state": "all"})
+    except GitHubError:
+        issues = []
+    for i in issues:
         is_pr = "pull_request" in i
         kind = "Pull request" if is_pr else "Issue"
         labels = ", ".join(label["name"] for label in i.get("labels", []))
         body = (i.get("body") or "").strip()
+        who = (i.get("user") or {}).get("login", "unknown")
         header = (
             f"{kind} #{i['number']}: {i['title']} [{i['state']}] "
-            f"opened by {i['user']['login']} on {_when(i['created_at'])}"
+            f"opened by {who} on {_when(i['created_at'])}"
         )
         if i.get("closed_at"):
             header += f", closed on {_when(i['closed_at'])}"
@@ -120,8 +140,6 @@ def load_repo(owner, repo, max_commits=300, max_issues=300):
             "url": i["html_url"],
             "date": i["created_at"],
         })
-
-    # 3. README (split into pieces)
     try:
         readme = _get(f"/repos/{owner}/{repo}/readme", raw=True).text
     except GitHubError:
@@ -137,5 +155,46 @@ def load_repo(owner, repo, max_commits=300, max_issues=300):
                 "url": f"https://github.com/{owner}/{repo}#readme",
                 "date": "",
             })
-
     return chunks
+
+
+def load_repo(owner, repo):
+    """-> {"commits": [oldest first], "extra": [chunks], "meta": {...}}"""
+    raw = _paged(f"/repos/{owner}/{repo}/commits", MAX_COMMITS)
+    if not raw:
+        raise GitHubError("No commits found in this repo.")
+
+    n_details = len(raw) if os.getenv("GITHUB_TOKEN") else min(len(raw), NO_TOKEN_DETAILS)
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        extra_job = pool.submit(_issues_and_readme, owner, repo)
+        details = list(pool.map(
+            lambda c: _commit_detail(owner, repo, c["sha"]), raw[:n_details]
+        ))
+        extra = extra_job.result()
+
+    commits = []
+    for i, c in enumerate(raw):
+        info = c["commit"]
+        iso = (info.get("committer") or info["author"])["date"]
+        message = info["message"].strip()
+        d = details[i] if i < len(details) else None
+        commits.append({
+            "sha": c["sha"],
+            "short": c["sha"][:7],
+            "title": message.splitlines()[0][:120] if message else c["sha"][:7],
+            "message": message[:1500],
+            "author": (c.get("author") or {}).get("login") or info["author"]["name"],
+            "date": iso,
+            "url": c["html_url"],
+            "files": d["files"] if d else [],
+            "n_files": d["n_files"] if d else 0,
+            "add": d["add"] if d else 0,
+            "del": d["del"] if d else 0,
+            "has_details": d is not None,
+        })
+    commits.reverse()  # oldest first = the order of the story
+    meta = {
+        "truncated": len(raw) >= MAX_COMMITS,
+        "no_details": sum(1 for c in commits if not c["has_details"]),
+    }
+    return {"commits": commits, "extra": extra, "meta": meta}

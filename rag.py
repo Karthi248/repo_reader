@@ -1,9 +1,10 @@
-"""The RAG part: embed chunks with Gemini, search them, answer only from hits.
-Search understands time: 'latest', 'first', 'last 10 days', 'today' ..."""
+"""RAG core: index commits + code changes + issues, search them (time-aware),
+explain the story with Gemini, and answer questions only from what was found."""
 import os
 import re
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -15,10 +16,13 @@ load_dotenv()
 
 EMBED_MODEL = "gemini-embedding-001"
 CHAT_MODEL = "gemini-3.5-flash-lite"
-DIMS = 768          # smaller vectors = faster and lighter
-BATCH = 50          # chunks per embedding request
+DIMS = 768            # smaller vectors = faster and lighter
+BATCH = 50            # chunks per embedding request
 CACHE_DIR = ".cache"
-WINDOW_LIMIT = 25   # max items handed over for "last N days" questions
+CACHE_VERSION = 2
+WINDOW_LIMIT = 25     # max items handed over for "last N days" questions
+EXPLAIN_BATCH = 8     # story steps explained per Gemini request
+MAX_TEXT = 2200       # max size of one chunk
 
 _client = None
 
@@ -30,7 +34,7 @@ def client():
     return _client
 
 
-# ---------- Embeddings ----------
+# ---------- Embeddings (batches run in parallel) ----------
 
 def _embed_batch(texts, task_type):
     """One embedding request, retried a few times (free tier can rate-limit)."""
@@ -50,19 +54,52 @@ def _embed_batch(texts, task_type):
             time.sleep(5 * 2 ** attempt)  # 5s, 10s, 20s
 
 
-def embed(texts, task_type, progress=None):
+def embed(texts, task_type):
     """Return an (n, DIMS) float32 array of unit-length vectors."""
-    vectors = []
-    for i in range(0, len(texts), BATCH):
-        vectors += _embed_batch(texts[i:i + BATCH], task_type)
-        if progress:
-            progress(min(i + BATCH, len(texts)) / len(texts))
-    arr = np.array(vectors, dtype=np.float32)
+    batches = [texts[i:i + BATCH] for i in range(0, len(texts), BATCH)]
+    if len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            parts = list(pool.map(lambda b: _embed_batch(b, task_type), batches))
+    else:
+        parts = [_embed_batch(batches[0], task_type)]
+    arr = np.array([v for part in parts for v in part], dtype=np.float32)
     arr /= np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9  # normalize
     return arr
 
 
-# ---------- Cache (so the same repo loads instantly next time) ----------
+# ---------- Chunks: what the search can find ----------
+
+def build_chunks(commits, extra):
+    """Every commit (message + files) and every file's code change becomes a chunk."""
+    chunks = []
+    for c in commits:
+        when = f"{c['date'][:10]} at {c['date'][11:16]} UTC"
+        files = ", ".join(
+            f"{f['name']} ({f['status']}, +{f['add']}/-{f['del']})" for f in c["files"]
+        )
+        hidden = c["n_files"] - len(c["files"])
+        if hidden > 0:
+            files += f" and {hidden} more files"
+        text = f"Commit {c['short']} by {c['author']}, committed on {when}\n{c['message']}"
+        if files:
+            text += f"\nFiles changed: {files}"
+        chunks.append({
+            "id": f"commit {c['short']}", "type": "commit", "title": c["title"],
+            "text": text[:MAX_TEXT], "url": c["url"], "date": c["date"], "sha": c["short"],
+        })
+        for f in c["files"][:6]:
+            if f["patch"]:
+                chunks.append({
+                    "id": f"{c['short']} / {f['name']}", "type": "diff",
+                    "title": f"{f['name']} in: {c['title']}",
+                    "text": (f"Code changes in {f['name']} ({f['status']}, +{f['add']}/-{f['del']}) "
+                             f"from commit {c['short']} ({c['title']}), {when}:\n{f['patch']}")[:MAX_TEXT],
+                    "url": c["url"], "date": c["date"], "sha": c["short"],
+                })
+    return chunks + list(extra)
+
+
+# ---------- Cache (the same repo opens instantly next time) ----------
 
 def _cache_paths(owner, repo):
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -73,22 +110,25 @@ def _cache_paths(owner, repo):
 
 def load_cache(owner, repo):
     json_path, npy_path = _cache_paths(owner, repo)
-    if os.path.exists(json_path) and os.path.exists(npy_path):
+    if not (os.path.exists(json_path) and os.path.exists(npy_path)):
+        return None
+    try:
         with open(json_path, encoding="utf-8") as f:
-            chunks = json.load(f)
+            state = json.load(f)
         vectors = np.load(npy_path)
-        # A copy saved before dates were stored is out of date: reload it
-        if any("date" not in c for c in chunks):
-            return None
-        if len(chunks) == len(vectors):
-            return chunks, vectors
-    return None
+    except Exception:
+        return None
+    if not isinstance(state, dict) or state.get("version") != CACHE_VERSION:
+        return None  # a copy saved by an older version: reload it
+    if len(state["chunks"]) != len(vectors):
+        return None
+    return state, vectors
 
 
-def save_cache(owner, repo, chunks, vectors):
+def save_cache(owner, repo, state, vectors):
     json_path, npy_path = _cache_paths(owner, repo)
     with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(chunks, f)
+        json.dump({**state, "version": CACHE_VERSION}, f)
     np.save(npy_path, vectors)
 
 
@@ -97,6 +137,7 @@ def save_cache(owner, repo, chunks, vectors):
 RECENT_RE = re.compile(r"\b(latest|last|newest|most recent|recent|recently|current)\b")
 FIRST_RE = re.compile(r"\b(first|oldest|earliest|initial|original|beginning)\b")
 WINDOW_RE = re.compile(r"\b(?:last|past|previous)\s+(\d+\s*)?(day|week|month)s?\b")
+SHA_RE = re.compile(r"\b[0-9a-f]{6,40}\b")
 
 
 def _parse(value):
@@ -135,9 +176,19 @@ def _dated(chunks, kinds):
     return sorted(items)
 
 
+def _mentioned(q, chunks):
+    """Short commit ids typed in the question (like a1b2c3d)."""
+    wanted = set()
+    for tok in SHA_RE.findall(q):
+        for c in chunks:
+            if c.get("sha") and c["sha"].startswith(tok[:7]):
+                wanted.add(c["sha"])
+    return wanted
+
+
 # ---------- Retrieval ----------
 
-def search(query, chunks, vectors, k=8, now=None):
+def search(query, chunks, vectors, k=10, now=None):
     """Return the chunks needed to answer: time-based picks + best text matches.
     Each returned chunk has a 'why' label saying how it was picked."""
     now = now or datetime.now(timezone.utc)
@@ -152,6 +203,15 @@ def search(query, chunks, vectors, k=8, now=None):
 
     commits = _dated(chunks, ("commit",))
     others = _dated(chunks, ("issue", "pr"))
+
+    wanted = _mentioned(q, chunks)
+    if wanted:
+        add("The commit you asked about",
+            [i for i, c in enumerate(chunks) if c.get("sha") in wanted])
+        order = [i for _, i in commits]
+        for pos, i in enumerate(order):
+            if chunks[i].get("sha") in wanted and pos > 0:
+                add("The commit just before it", [order[pos - 1]])
 
     cutoff = _cutoff(q, now)
     if cutoff:
@@ -172,30 +232,123 @@ def search(query, chunks, vectors, k=8, now=None):
     return [{**chunks[i], "why": label} for label, i in picked]
 
 
-# ---------- Grounded answer ----------
+# ---------- Explaining the story (Gemini, runs while the chart is already shown) ----------
 
-SYSTEM = """You answer questions about the history of a GitHub repository.
-You are given items (commits, issues, pull requests, README parts) grouped in sections.
+def _generate_json(prompt):
+    """Ask Gemini for JSON; return the parsed list/dict, or None if it fails."""
+    for attempt in range(3):
+        try:
+            res = client().models.generate_content(
+                model=CHAT_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            return json.loads((res.text or "").strip())
+        except Exception:
+            if attempt == 2:
+                return None
+            time.sleep(3 * (attempt + 1))
+
+
+def _brief(node):
+    lines = [f"STEP {node['id']} ({node['start'][:10]} to {node['end'][:10]}):"]
+    for c in node["commits"]:
+        lines.append(f"- commit {c['short']} by {c['author']}: {c['message'][:300]}")
+        for f in c["files"][:6]:
+            lines.append(f"  file {f['name']} ({f['status']}, +{f['add']}/-{f['del']})")
+            if f["patch"]:
+                lines.append("  code changes:\n" + f["patch"][:500])
+    return "\n".join(lines)[:3500]
+
+
+EXPLAIN_PROMPT = """You explain a GitHub repo's history to someone new to the repo.
+Below are steps of the history (each is one or more commits with their code changes).
+For EVERY step write:
+- "title": at most 7 plain words saying what happened
+- "explanation": 2 or 3 short sentences: what changed in the files/code and, only if the
+  commit message gives a reason, why. Mention real file or function names.
+- "why_stated": true only if a commit message states the reason, otherwise false.
+Use ONLY the text below. Return a JSON list: [{"id": "n0", "title": "...", "explanation": "...", "why_stated": false}]
+
+"""
+
+
+def explain_nodes(nodes):
+    """{node id: {title, explanation, why_stated}} - batches run in parallel."""
+    batches = [nodes[i:i + EXPLAIN_BATCH] for i in range(0, len(nodes), EXPLAIN_BATCH)]
+
+    def one(batch):
+        data = _generate_json(EXPLAIN_PROMPT + "\n\n".join(_brief(n) for n in batch))
+        return data if isinstance(data, list) else []
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for items in pool.map(one, batches):
+            for it in items:
+                if isinstance(it, dict) and it.get("id"):
+                    out[str(it["id"])] = {
+                        "title": str(it.get("title", ""))[:80],
+                        "explanation": str(it.get("explanation", "")),
+                        "why_stated": bool(it.get("why_stated", False)),
+                    }
+    return out
+
+
+def name_phases(nodes, phases, explain):
+    """A short name for each phase (list of strings, '' if unknown)."""
+    by_id = {n["id"]: n for n in nodes}
+    lines = []
+    for i, ph in enumerate(phases, 1):
+        titles = "; ".join(
+            (explain.get(nid, {}).get("title") or by_id[nid]["commits"][0]["title"])
+            for nid in ph["node_ids"]
+        )
+        lines.append(f"Phase {i}: {titles}")
+    prompt = (
+        f"Give each phase of a repo's history a short name (max 4 words). "
+        f"Return a JSON list of exactly {len(phases)} strings.\n\n" + "\n".join(lines)
+    )
+    data = _generate_json(prompt)
+    if isinstance(data, list) and len(data) == len(phases):
+        return [str(x)[:40] for x in data]
+    return [""] * len(phases)
+
+
+def explain_story(nodes, phases):
+    explain = explain_nodes(nodes)
+    return explain, name_phases(nodes, phases, explain)
+
+
+# ---------- Grounded, detailed answer ----------
+
+SYSTEM = """You explain a GitHub repository's history to someone who is new to it.
+You are given items (commits, code changes, issues, pull requests, README parts)
+grouped in sections, plus an auto-generated timeline overview.
 
 Rules:
-1. Use ONLY the items provided. Never use outside knowledge about the repo.
-2. Cite every claim with a markdown link using the item's name and link,
-   for example [commit a1b2c3d](https://...) or [PR #12](https://...).
-   Only use links that were given to you. Never invent hashes or numbers.
-3. If the items do not contain the answer, say exactly: "I couldn't find that
-   in the loaded repo history." Do not guess.
-4. Every item shows its date and time in UTC. Today's date is given in the
-   question. For latest, last, first, oldest or recent questions, use the
-   sections "Newest items" and "Oldest items" (already sorted) or compare the
-   dates yourself. Give the date (and time if useful) in your answer.
-5. Only the recent part of a very large repo (about 300 commits and 300
-   issues/PRs) is loaded. For "first" or "oldest", say "the oldest commit in
-   the loaded history".
-6. If a NOTE says nothing was found in a time period, tell the user plainly.
-7. Keep answers short and clear."""
+1. Use ONLY the items provided (and the overview for context). Never use outside
+   knowledge about the repo. If the overview and the items disagree, trust the items.
+2. Be detailed and well organised. For questions about a change use these bold
+   labels: **What changed** (file by file; quote at most 6 lines of code from the
+   code changes in a fenced code block when it helps), **Why** (only if a commit
+   message, issue or PR states the reason; otherwise write "Not stated in the repo."
+   and, if the code makes it obvious, add "Likely reason (inferred): ..."),
+   **Difference from the previous version**, **Impact and related commits**.
+   Skip a label only if it does not apply.
+3. Cite every claim with a markdown link using the item's name and link, for example
+   [commit a1b2c3d](https://...) or [PR #12](https://...). Only use links that were
+   given to you. Never invent hashes, file names, functions or numbers.
+4. If the items do not contain the answer, say exactly: "I couldn't find that in the
+   loaded repo history." Do not guess.
+5. Every item shows its date and time in UTC. Today's date is given in the question.
+   For latest, last, first, oldest or recent questions, use the sections "Newest items"
+   and "Oldest items" (already sorted) or compare the dates yourself.
+6. Only the recent part of a big repo (about 100 commits) is loaded. For "first" or
+   "oldest", say "the oldest commit in the loaded history".
+7. If a NOTE says nothing was found in a time period, tell the user plainly."""
 
 
-def answer(question, hits, history):
+def answer(question, hits, history, overview=""):
     """history = list of (speaker, text) for earlier turns."""
     now = datetime.now(timezone.utc)
 
@@ -216,6 +369,7 @@ def answer(question, hits, history):
     convo = "\n".join(f"{who}: {text}" for who, text in history[-6:])
     prompt = (
         f"Today is {now:%A, %d %B %Y, %H:%M} UTC.\n\n{note}"
+        + (f"## Timeline overview (auto-generated)\n{overview}\n\n" if overview else "")
         + "\n\n".join(sections)
         + f"\n\nConversation so far:\n{convo or '(none)'}\n\nQuestion: {question}"
     )
