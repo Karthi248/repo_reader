@@ -43,7 +43,7 @@ def _merge_score(a, b):
     jaccard = len(fa & fb) / len(fa | fb) if (fa | fb) else 0.0
     same_day = 1.0 if a[-1]["date"][:10] == b[0]["date"][:10] else 0.0
     smallness = 1.0 / (1.0 + (_size(a) + _size(b)) / 50.0)
-    return 2 * jaccard + same_day + smallness - 0.15 * (len(a) + len(b))
+    return 2 * jaccard + 2 * same_day + smallness - 0.15 * (len(a) + len(b))
 
 
 def _make_node(i, group):
@@ -119,6 +119,12 @@ def short_date(node):
     return f"{a.strftime('%b %d')} - {b.strftime('%b %d')}"
 
 
+def exact_time(node, year=True):
+    """Exact date and time of the LAST commit in this step (UTC), never a range."""
+    d = parse_date(node["end"])
+    return f"{d:%b %d, %Y}, {d:%H:%M} UTC" if year else f"{d:%b %d}, {d:%H:%M} UTC"
+
+
 def node_title(node, explain=None):
     e = (explain or {}).get(node["id"])
     if e and e.get("title"):
@@ -157,7 +163,7 @@ def _html_label(node, explain):
     if len(node["commits"]) > 1:
         tail = f"{len(node['commits'])} commits | " + tail
     head = (f'<FONT POINT-SIZE="9" COLOR="#475569"><B>STEP {num}</B>'
-            f' | {_h(short_date(node).upper())}</FONT>')
+            f' | {_h(exact_time(node).upper())}</FONT>')
     title = "<BR/>".join(f"<B>{_h(line)}</B>" for line in _wrap(node_title(node, explain)))
     meta = f'<FONT POINT-SIZE="9" COLOR="#334155">{_h(tail)}</FONT>'
     return f"<{head}<BR/>{title}<BR/>{meta}>"
@@ -259,5 +265,5 @@ def overview_text(nodes, phases, explain=None, names=None):
         for nid in ph["node_ids"]:
             n = by_id[nid]
             shas = ", ".join(c["short"] for c in n["commits"])
-            lines.append(f"  - {short_date(n)}: {node_title(n, explain)} (commits {shas})")
+            lines.append(f"  - {exact_time(n)}: {node_title(n, explain)} (commits {shas})")
     return "\n".join(lines)

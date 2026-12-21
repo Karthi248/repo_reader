@@ -79,12 +79,14 @@ def draw_story(box, d):
                 st.markdown(f"#### Phase {pi + 1}" + (f": {name}" if name else ""))
             for nid in ph["node_ids"]:
                 n = by_id[nid]
-                with st.expander(f"{story.short_date(n)} · {story.node_title(n, explain)}"):
+                with st.expander(f"{story.exact_time(n, year=False)} · {story.node_title(n, explain)}"):
                     e = explain.get(nid)
                     if e and e["explanation"]:
                         st.write(e["explanation"])
                         if not e["why_stated"]:
                             st.caption("The commit message doesn't state a reason, so this only describes what the code changed.")
+                    if len(n["commits"]) > 1:
+                        st.caption(f"This step groups {len(n['commits'])} small commits. The time on the box is the last one.")
                     for c in n["commits"]:
                         st.markdown(
                             f"- [`{c['short']}`]({c['url']}) {c['title']} - {c['author']}, "
