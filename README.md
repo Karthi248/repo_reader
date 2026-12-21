@@ -4,7 +4,7 @@ Paste a public GitHub repo link and see how it grew, step by step, from the firs
 commit to the last, as a flowchart. Then ask anything about it in the chat.
 
 ## What you get
-- **Story tab:** a flowchart with about 70% as many boxes as commits (30 commits = 21 boxes), grouped into colored phases. Green = files added, red = files deleted, blue = files changed. Tap a box for the plain-English explanation, the commits and the files.
+- **Story tab:** a flowchart with one box per step, grouped into colored phases. Tiny commits made on the same day can share a box (about 70% as many boxes as commits when possible), but a box never mixes days, so its date is always the date of every commit inside it. Green = files added, red = files deleted, blue = files changed. Tap a box for the plain-English explanation, the commits and the files.
 - **Files tab:** every file, when it was created, how often it changed, and whether it was deleted (plain Python, always exact).
 - **Chat tab:** detailed answers (what changed file by file, why, difference from the previous commit) with links to the exact commits. Try "Explain commit a1b2c3d", "What changed in style.css?", "What happened in the last 10 days?".
 

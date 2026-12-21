@@ -86,7 +86,7 @@ def draw_story(box, d):
                         if not e["why_stated"]:
                             st.caption("The commit message doesn't state a reason, so this only describes what the code changed.")
                     if len(n["commits"]) > 1:
-                        st.caption(f"This step groups {len(n['commits'])} small commits. The time on the box is the last one.")
+                        st.caption(f"This step groups {len(n['commits'])} small commits from the same day. The time on the box is the last one.")
                     for c in n["commits"]:
                         st.markdown(
                             f"- [`{c['short']}`]({c['url']}) {c['title']} - {c['author']}, "

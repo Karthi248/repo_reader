@@ -58,8 +58,8 @@ def _make_node(i, group):
     return {
         "id": f"n{i}",
         "commits": group,
-        "start": group[0]["date"],
-        "end": group[-1]["date"],
+        "start": min(c["date"] for c in group),
+        "end": max(c["date"] for c in group),
         "stats": {
             "files": len(files) + hidden,
             "add": sum(c["add"] for c in group),
@@ -70,16 +70,25 @@ def _make_node(i, group):
     }
 
 
+def _days(group):
+    return {c["date"][:10] for c in group}
+
+
 def build_nodes(commits):
-    """Merge only tiny neighbouring commits until about 70% of them remain."""
-    groups = [[c] for c in commits]
+    """Merge tiny neighbouring commits of the SAME DAY (never across days), so the
+    date on a box is always the date of every commit inside it."""
+    groups = [[c] for c in sorted(commits, key=lambda c: c["date"])]
     target = target_count(len(groups))
     while len(groups) > target:
-        best, best_score = 0, float("-inf")
+        best, best_score = None, float("-inf")
         for i in range(len(groups) - 1):
-            s = _merge_score(groups[i], groups[i + 1])
-            if s > best_score:
-                best, best_score = i, s
+            if len(_days(groups[i]) | _days(groups[i + 1])) > 1:
+                continue  # different days: never merge
+            score = _merge_score(groups[i], groups[i + 1])
+            if best is None or score > best_score:
+                best, best_score = i, score
+        if best is None:
+            break  # nothing left that can be merged without mixing days
         groups[best:best + 2] = [groups[best] + groups[best + 1]]
     return [_make_node(i, g) for i, g in enumerate(groups)]
 
@@ -227,7 +236,7 @@ def file_table(commits):
     """One row per file: when created, how often changed, deleted or not."""
     first_day = commits[0]["date"][:10] if commits else ""
     info = {}
-    for c in commits:  # oldest first
+    for c in sorted(commits, key=lambda c: c["date"]):  # oldest first
         for f in c["files"]:
             if f["status"] == "renamed" and f.get("prev") and f["prev"] in info:
                 info[f["prev"]]["Status"] = f"renamed to {f['name']}"

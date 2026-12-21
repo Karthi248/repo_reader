@@ -192,7 +192,7 @@ def load_repo(owner, repo):
             "del": d["del"] if d else 0,
             "has_details": d is not None,
         })
-    commits.reverse()  # oldest first = the order of the story
+    commits.sort(key=lambda c: c["date"])  # oldest first, by real commit time
     meta = {
         "truncated": len(raw) >= MAX_COMMITS,
         "no_details": sum(1 for c in commits if not c["has_details"]),

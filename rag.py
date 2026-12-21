@@ -19,7 +19,7 @@ CHAT_MODEL = "gemini-3.5-flash-lite"
 DIMS = 768            # smaller vectors = faster and lighter
 BATCH = 50            # chunks per embedding request
 CACHE_DIR = ".cache"
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 WINDOW_LIMIT = 25     # max items handed over for "last N days" questions
 EXPLAIN_BATCH = 8     # story steps explained per Gemini request
 MAX_TEXT = 2200       # max size of one chunk
