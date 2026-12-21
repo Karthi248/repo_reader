@@ -1,261 +1,731 @@
+import hmac
+import inspect
+import json
 import os
+import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import urllib.request
 
 import streamlit as st
-from dotenv import load_dotenv
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 
-import github_loader as gh
-import rag
-import story
+import rag_engine as rag
 
-load_dotenv()
+# Override on Render with an environment variable if Google retires this model again.
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-st.set_page_config(page_title="Repo Story", page_icon="🗺️")
-st.title("🗺️ Repo Story")
-st.caption(
-    "Paste a public GitHub repo to see how it grew, step by step, from the first "
-    "commit to the last. Then ask anything about it."
+st.set_page_config(
+    page_title="Study Buddy",
+    page_icon="📚",
+    layout="centered",
+    initial_sidebar_state="collapsed",
 )
 
-if not os.getenv("GEMINI_API_KEY"):
-    st.error("GEMINI_API_KEY is not set. Add it to .env (local) or to the Render environment variables.")
-    st.stop()
+# --------------------------------------------------------------------------
+# Look & feel
+# --------------------------------------------------------------------------
+st.markdown(
+    """
+<style>
+/* layout: tighter on phones, room for the big input at the bottom */
+.block-container {padding-top: 1.2rem; padding-bottom: 8rem; max-width: 760px;}
+footer, .stAppDeployButton, [data-testid="stDecoration"] {display: none !important;}
 
-ss = st.session_state
-ss.setdefault("data", None)      # everything about the loaded repo
-ss.setdefault("vectors", None)   # search index (None = chat not ready)
-ss.setdefault("messages", [])    # each: {"role", "content", "sources"}
+/* don't grey-out the page while Streamlit reruns (makes switching feel instant) */
+[data-stale="true"] {opacity: 1 !important;}
+
+/* title */
+.app-title {font-size: 1.7rem; font-weight: 800; letter-spacing: -0.02em; margin: 0;}
+.app-sub {opacity: .65; font-size: .9rem; margin: 0 0 .6rem 0;}
+
+/* chat bubbles */
+[data-testid="stChatMessage"] {
+    background: rgba(127,127,127,.09);
+    border-radius: 18px;
+    padding: .85rem 1rem;
+    margin-bottom: .55rem;
+}
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    background: rgba(124,156,255,.16);
+}
+[data-testid="stChatMessage"] p {line-height: 1.55;}
+
+/* BIG chat box (16px font also stops iOS zooming in on focus) */
+[data-testid="stChatInput"] {border-radius: 28px;}
+[data-testid="stChatInput"] textarea {
+    font-size: 16px !important;
+    min-height: 54px !important;
+    padding-top: 14px !important;
+}
+
+/* subject pills */
+[data-testid="stPills"] button, [data-testid="stPills"] [role="option"] {
+    border-radius: 999px; font-weight: 600;
+}
+
+/* small "typing" dots shown while we wait for the first word */
+.dots span {display:inline-block; width:8px; height:8px; margin:0 3px; border-radius:50%;
+            background: currentColor; opacity:.3; animation: blink 1.2s infinite;}
+.dots span:nth-child(2) {animation-delay:.2s;} .dots span:nth-child(3) {animation-delay:.4s;}
+@keyframes blink {0%,80%,100%{opacity:.25} 40%{opacity:1}}
+
+/* header row stays on ONE line on phones (title left, buttons right) */
+.st-key-header [data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; align-items: center; gap: .4rem;}
+.st-key-header [data-testid="stColumn"] {min-width: 0 !important; width: auto !important; flex: 0 0 auto !important;}
+.st-key-header [data-testid="stColumn"]:first-child {flex: 1 1 0 !important;}
+
+@media (max-width: 640px) {
+    .block-container {padding-left: .8rem; padding-right: .8rem;}
+    .app-title {font-size: 1.4rem;}
+}
+</style>
+""",
+    unsafe_allow_html=True,
+)
 
 
-# ---------- Drawing helpers ----------
+# --------------------------------------------------------------------------
+# Cached singletons
+# --------------------------------------------------------------------------
+@st.cache_resource(show_spinner=False)
+def get_store():
+    store = rag.IndexStore()
+    store.start_warmup()  # builds every subject's index in the background
+    return store
 
-def animation_css():
-    """Gentle motion: boxes fade in one after another, arrows flow, steps slide up."""
-    stagger = "\n".join(
-        f"g.node:nth-child({i}) {{ animation-delay: {i * 0.03:.2f}s; }}" for i in range(1, 91)
+
+@st.cache_resource(show_spinner=False)
+def get_client():
+    key = os.environ.get("GEMINI_API_KEY")
+    return genai.Client(api_key=key) if key else None
+
+
+@st.cache_data(show_spinner=False, max_entries=96)
+def get_fig_descs(path, page_no, terms, fallback):
+    return rag.pick_figures(path, page_no, set(terms), fallback=fallback)
+
+
+@st.cache_data(show_spinner=False, max_entries=48)
+def get_crop(path, page_no, box):
+    return rag.render_clip(path, page_no, box)
+
+
+# --------------------------------------------------------------------------
+# Saved chats + settings
+#   - If UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are set in Render, chats are
+#     stored online (permanent, survives Render sleeping and redeploys).
+#   - Otherwise they go to a file on the server, which Render's free plan erases.
+# --------------------------------------------------------------------------
+UP_URL = (os.environ.get("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
+UP_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or ""
+USE_CLOUD = bool(UP_URL and UP_TOKEN)
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(rag.BASE_DIR, "data"))
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+SETTING_KEYS = {"allow_general": False, "show_figs": True, "debug": False, "smart_search": True}
+MAX_SAVED = 40
+K_SETTINGS = "studybuddy:settings"
+
+
+def K_HIST(subject):
+    return f"studybuddy:hist:{subject}"
+
+
+def _up(cmd):
+    req = urllib.request.Request(
+        UP_URL,
+        data=json.dumps(cmd).encode("utf-8"),
+        headers={"Authorization": f"Bearer {UP_TOKEN}", "Content-Type": "application/json"},
+        method="POST",
     )
-    return f"""<style>
-@keyframes cs-fade {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
-@keyframes cs-flow {{ to {{ stroke-dashoffset: -28; }} }}
-@keyframes cs-rise {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: none; }} }}
-g.edge path {{ stroke-dasharray: 8 6; animation: cs-flow 1.4s linear infinite; }}
-g.node {{ animation: cs-fade 0.7s ease both; }}
-{stagger}
-div[data-testid="stExpander"] {{ animation: cs-rise 0.45s ease both; }}
-@media (prefers-reduced-motion: reduce) {{ g.edge path, g.node, div[data-testid="stExpander"] {{ animation: none; }} }}
-</style>"""
+    with urllib.request.urlopen(req, timeout=6) as r:
+        body = json.loads(r.read().decode("utf-8"))
+    if isinstance(body, dict) and body.get("error"):
+        raise RuntimeError(body["error"])
+    return body.get("result")
 
 
-def show_graph(dot):
+def load_state(subjects):
+    """Returns (state_dict, backend) where backend is 'cloud' or 'file'."""
+    if USE_CLOUD:
+        try:
+            vals = _up(["MGET", K_SETTINGS] + [K_HIST(s) for s in subjects])
+            meta = json.loads(vals[0]) if vals[0] else {}
+            hist = {}
+            for s, v in zip(subjects, vals[1:]):
+                if v:
+                    hist[s] = json.loads(v)
+            return {"hist": hist, "settings": meta.get("settings", {}), "subject": meta.get("subject")}, "cloud"
+        except Exception:
+            pass
     try:
-        st.graphviz_chart(dot, width="stretch")
-    except TypeError:  # older Streamlit versions have no width option
-        st.graphviz_chart(dot)
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data, "file"
+    except Exception:
+        pass
+    return {}, ("cloud" if USE_CLOUD else "file")
 
 
-def draw_story(box, d):
-    """Flowchart + the step list. Called twice: instantly, then again with explanations."""
-    nodes, phases, explain, names = d["nodes"], d["phases"], d["explain"], d["names"]
-    by_id = {n["id"]: n for n in nodes}
-    with box.container():
-        st.caption(
-            f"{len(d['commits'])} commits shown as {len(nodes)} steps, oldest to newest. "
-            "Green = files added, red = files deleted, blue = files changed."
-        )
-        if d["meta"]["truncated"]:
-            st.caption("Big repo: showing the latest 100 commits.")
-        if d["meta"]["no_details"]:
-            st.warning(
-                f"File details are missing for {d['meta']['no_details']} commits "
-                "(GitHub rate limit). Add a GITHUB_TOKEN to see everything."
-            )
-        show_graph(story.make_dot(nodes, phases, explain, names))
-        if not explain:
-            st.info("Explaining each step in plain English... it appears below in a few seconds.")
-        for pi, ph in enumerate(phases):
-            if len(phases) > 1:
-                name = names[pi] if pi < len(names) and names[pi] else ""
-                st.markdown(f"#### Phase {pi + 1}" + (f": {name}" if name else ""))
-            for nid in ph["node_ids"]:
-                n = by_id[nid]
-                with st.expander(f"{story.exact_time(n, year=False)} · {story.node_title(n, explain)}"):
-                    e = explain.get(nid)
-                    if e and e["explanation"]:
-                        st.write(e["explanation"])
-                        if not e["why_stated"]:
-                            st.caption("The commit message doesn't state a reason, so this only describes what the code changed.")
-                    if len(n["commits"]) > 1:
-                        st.caption(f"This step groups {len(n['commits'])} small commits from the same day. The time on the box is the last one.")
-                    for c in n["commits"]:
-                        st.markdown(
-                            f"- [`{c['short']}`]({c['url']}) {c['title']} - {c['author']}, "
-                            f"{c['date'][:10]} {c['date'][11:16]} UTC"
-                        )
-                    files = list(dict.fromkeys(f["name"] for c in n["commits"] for f in c["files"]))
-                    if files:
-                        st.caption("Files: " + ", ".join(files[:12]) + (" ..." if len(files) > 12 else ""))
-
-
-def draw_files(box, d):
-    with box.container():
-        who = ", ".join(f"{a} ({k})" for a, k in story.contributors(d["commits"]))
-        st.caption(f"Contributors: {who}")
-        rows = story.file_table(d["commits"])
-        if rows:
-            st.dataframe(rows)
-        else:
-            st.info("No file details are available for this repo.")
-
-
-def show_sources(hits):
-    if hits:
-        with st.expander("Sources used"):
-            for h in hits:
-                title = h["title"].replace("[", "(").replace("]", ")")
-                st.markdown(f"- [{h['id']}]({h['url']}) - {title}")
-
-
-# ---------- Load a repo ----------
-st.markdown(animation_css(), unsafe_allow_html=True)
-url = st.text_input("GitHub repo link", placeholder="https://github.com/owner/repo")
-fresh = st.checkbox("Fetch fresh data (ignore the saved copy)")
-pressed = st.button("Load repo", type="primary")
-
-if pressed and not url.strip():
-    st.warning("Paste a repo link first.")
-    st.stop()
-if not pressed and ss.data is None:
-    st.info("Paste a repo link above and click **Load repo** to start.")
-    st.stop()
-
-tab_story, tab_files, tab_chat = st.tabs(["🗺️ Story", "📁 Files", "💬 Chat"])
-story_box = tab_story.empty()
-files_box = tab_files.empty()
-drawn = False
-
-if pressed:
-    try:
-        owner, repo = gh.parse_repo(url)
-        cached = None if fresh else rag.load_cache(owner, repo)
-        if cached:
-            state, vectors = cached
-            commits = state["commits"]
-            nodes = story.build_nodes(commits)
-            d = {
-                "repo": f"{owner}/{repo}", "commits": commits, "nodes": nodes,
-                "phases": story.split_phases(nodes), "explain": state["explain"],
-                "names": state["names"], "meta": state["meta"], "chunks": state["chunks"],
+def save_state(all_subjects=False):
+    ss_ = st.session_state
+    subj = ss_.get("subject")
+    settings = {k: bool(ss_.get(k, d)) for k, d in SETTING_KEYS.items()}
+    targets = list(subjects) if all_subjects else ([subj] if subj else [])
+    ok = True
+    if USE_CLOUD:
+        try:
+            _up(["SET", K_SETTINGS, json.dumps({"settings": settings, "subject": subj})])
+            for s in targets:
+                data = ss_["hist"].get(s, [])[-MAX_SAVED:]
+                _up(["SET", K_HIST(s), json.dumps(data, ensure_ascii=False)])
+        except Exception:
+            ok = False
+    if not USE_CLOUD or not ok:
+        try:
+            data = {
+                "hist": {k: v[-MAX_SAVED:] for k, v in ss_["hist"].items()},
+                "settings": settings,
+                "subject": subj,
             }
-            ss.data, ss.vectors, ss.messages = d, vectors, []
-        else:
-            with st.status("Loading the repo...", expanded=True) as status:
-                st.write("Reading commits and code changes from GitHub...")
-                loaded = gh.load_repo(owner, repo)
-                commits = loaded["commits"]
-                nodes = story.build_nodes(commits)
-                d = {
-                    "repo": f"{owner}/{repo}", "commits": commits, "nodes": nodes,
-                    "phases": story.split_phases(nodes), "explain": {}, "names": [],
-                    "meta": loaded["meta"], "chunks": [],
-                }
-                # 1) Instant: the chart comes straight from GitHub data (no AI needed)
-                draw_story(story_box, d)
-                draw_files(files_box, d)
-                drawn = True
-                ss.data, ss.vectors, ss.messages = d, None, []
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+        except Exception:
+            ok = False if not USE_CLOUD else ok
+    ss_["save_ok"] = ok
 
-                # 2) In parallel: explain every step with Gemini + build the search index
-                st.write("Explaining each step and indexing the history...")
-                d["chunks"] = rag.build_chunks(commits, loaded["extra"])
-                texts = [c["text"] for c in d["chunks"]]
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    f_vec = pool.submit(rag.embed, texts, "RETRIEVAL_DOCUMENT")
-                    f_exp = pool.submit(rag.explain_story, nodes, d["phases"])
-                    redrawn = False
-                    while not (f_vec.done() and f_exp.done()):
-                        if f_exp.done() and not redrawn:
-                            try:
-                                d["explain"], d["names"] = f_exp.result()
-                            except Exception:
-                                pass  # the chart still works without explanations
-                            draw_story(story_box, d)
-                            redrawn = True
-                        time.sleep(0.3)
-                    if not redrawn:
-                        try:
-                            d["explain"], d["names"] = f_exp.result()
-                        except Exception:
-                            pass
-                        draw_story(story_box, d)
-                    try:
-                        vectors = f_vec.result()
-                    except Exception as e:
-                        vectors = None
-                        st.error(f"The chat index could not be built: {e}")
-                ss.vectors = vectors
-                if vectors is not None and d["explain"]:
-                    rag.save_cache(owner, repo, {
-                        "commits": commits, "chunks": d["chunks"], "explain": d["explain"],
-                        "names": d["names"], "meta": d["meta"],
-                    }, vectors)
-                status.update(label="Repo loaded", state="complete")
-    except gh.GitHubError as e:
-        st.error(str(e))
-    except Exception as e:
-        st.error(f"Something went wrong: {e}")
 
-if ss.data is None:
+store = get_store()
+client = get_client()
+
+if client is None:
+    st.error("GEMINI_API_KEY is missing. Add it in Render → Environment, then redeploy.")
     st.stop()
-if not drawn:
-    draw_story(story_box, ss.data)
-    draw_files(files_box, ss.data)
 
-# ---------- Chat ----------
-with tab_chat:
-    d = ss.data
-    if ss.vectors is None:
-        st.info("Chat is not available for this repo right now. Click Load repo to try again.")
-    else:
-        issues = sum(c["type"] == "issue" for c in d["chunks"])
-        prs = sum(c["type"] == "pr" for c in d["chunks"])
-        st.caption(f"{d['repo']}: {len(d['commits'])} commits, {issues} issues, {prs} pull requests indexed.")
-        if not ss.messages:
-            st.caption('Try: "Explain commit a1b2c3d", "What changed in style.css?" or "Why was the navbar changed?"')
-        for m in ss.messages:
-            with st.chat_message(m["role"]):
-                st.markdown(m["content"])
-                if m["role"] == "assistant":
-                    show_sources(m["sources"])
-
-        question = st.chat_input("Ask about this repo's history...")
-        if question:
-            history = [
-                ("User" if m["role"] == "user" else "Assistant", m["content"])
-                for m in ss.messages
-            ]
-            # Short follow-ups ("who wrote it?") are searched with the last question
-            search_text = question
-            earlier = [m["content"] for m in ss.messages if m["role"] == "user"]
-            if earlier and len(question.split()) < 6:
-                search_text = earlier[-1] + " " + question
-
-            overview = story.overview_text(d["nodes"], d["phases"], d["explain"], d["names"])
-            with st.chat_message("user"):
-                st.markdown(question)
-            with st.chat_message("assistant"):
-                with st.spinner("Reading the repo history..."):
-                    try:
-                        hits = rag.search(search_text, d["chunks"], ss.vectors)
-                        reply = rag.answer(question, hits, history, overview)
-                    except Exception as e:
-                        hits, reply = [], f"Something went wrong: {e}"
-                st.markdown(reply)
-                show_sources(hits)
-            ss.messages.append({"role": "user", "content": question, "sources": []})
-            ss.messages.append({"role": "assistant", "content": reply, "sources": hits})
-
-with st.sidebar:
-    if st.button("Clear chat"):
-        ss.messages = []
+APP_PASSWORD = os.environ.get("APP_PASSWORD")
+if APP_PASSWORD and not st.session_state.get("authed"):
+    st.markdown("### 🔒 Study Buddy")
+    pw = st.text_input("Password", type="password")
+    if pw and hmac.compare_digest(pw, APP_PASSWORD):
+        st.session_state["authed"] = True
         st.rerun()
+    elif pw:
+        st.error("Wrong password")
+    st.stop()
+
+subjects = rag.list_subjects()
+if not subjects:
+    st.warning("No subjects found. Add PDFs inside `courses/<SUBJECT>/` in your GitHub repo.")
+    st.stop()
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+ss = st.session_state
+if "loaded" not in ss:
+    _saved, _backend = load_state(subjects)
+    ss["hist"] = _saved.get("hist", {}) if isinstance(_saved.get("hist"), dict) else {}
+    for _k, _d in SETTING_KEYS.items():
+        ss[_k] = bool(_saved.get("settings", {}).get(_k, _d))
+    ss["subject"] = _saved.get("subject")
+    ss["backend"] = _backend
+    ss["loaded"] = True
+ss.setdefault("rec_n", 0)
+if ss.get("subject") not in subjects:
+    ss["subject"] = subjects[0]
+if ss.get("subject_pills") not in subjects:
+    ss["subject_pills"] = ss["subject"]
+
+
+def _on_subject_change():
+    if ss.get("subject_pills") is None:  # tapping the active pill again un-selects it
+        ss["subject_pills"] = ss["subject"]
+    else:
+        ss["subject"] = ss["subject_pills"]
+    save_state()
+
+
+# --------------------------------------------------------------------------
+# Header + subject switcher
+# --------------------------------------------------------------------------
+supports_audio_in_chat = "accept_audio" in inspect.signature(st.chat_input).parameters
+
+voice_clip = None
+with st.container(key="header"):
+    cols = st.columns([6, 1] if supports_audio_in_chat else [6, 1, 1])
+    with cols[0]:
+        st.markdown('<p class="app-title">📚 Study Buddy</p>', unsafe_allow_html=True)
+        st.markdown('<p class="app-sub">Answers only from your own notes</p>', unsafe_allow_html=True)
+    with cols[1]:
+        settings_box = st.popover("⚙️", help="Settings")
+    if not supports_audio_in_chat:
+        with cols[2]:
+            with st.popover("🎤", help="Ask by voice"):
+                voice_clip = st.audio_input(
+                    "Record your question", key=f"rec_{ss['rec_n']}", label_visibility="collapsed"
+                )
+
+st.pills(
+    "Subject",
+    subjects,
+    selection_mode="single",
+    key="subject_pills",
+    on_change=_on_subject_change,
+    label_visibility="collapsed",
+)
+subject = ss["subject"]
+hist = ss["hist"].setdefault(subject, [])
+
+with settings_box:
+    st.toggle("Smart search (understands short forms & synonyms)", key="smart_search", on_change=save_state)
+    st.toggle("Show figures & diagrams from notes", key="show_figs", on_change=save_state)
+    st.toggle("Use general knowledge if notes don't cover it", key="allow_general", on_change=save_state)
+    st.toggle("Show how the answer was found (for checking)", key="debug", on_change=save_state)
+    if st.button("🗑️ Clear this chat"):
+        ss["hist"][subject] = []
+        save_state()
+        st.rerun()
+    if st.button("🗑️ Clear all chats"):
+        ss["hist"] = {}
+        save_state(all_subjects=True)
+        st.rerun()
+    peek = store.peek(subject)
+    if peek is not None:
+        st.caption(f"{subject}: {peek.stats['pdfs']} PDFs · {peek.stats['pages']} pages")
+    if ss.get("backend") == "cloud" and ss.get("save_ok", True):
+        st.caption("☁️ History is saved online")
+    elif ss.get("backend") == "cloud":
+        st.caption("⚠️ Couldn't reach the online history store just now")
+    else:
+        st.caption("⚠️ History is only on the server and is erased when Render sleeps or redeploys")
+    st.caption(f"Model: {MODEL}")
+
+allow_general = ss["allow_general"]
+show_figs = ss["show_figs"]
+debug = ss["debug"]
+smart_search = ss["smart_search"]
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+def fix_latex(t):
+    t = re.sub(r"\\\[(.+?)\\\]", lambda m: "$$" + m.group(1) + "$$", t, flags=re.S)
+    t = re.sub(r"\\\((.+?)\\\)", lambda m: "$" + m.group(1) + "$", t, flags=re.S)
+    return t
+
+
+def show_image(png, caption):
+    try:
+        st.image(png, caption=caption, width="stretch")
+    except Exception:
+        st.image(png, caption=caption, use_container_width=True)
+
+
+def friendly_error(e):
+    code = getattr(e, "code", None)
+    if code == 404:
+        return (
+            f"The AI model `{MODEL}` is not available. In Render → Environment, set "
+            "`GEMINI_MODEL` to a current model name from Google AI Studio and redeploy."
+        )
+    if code == 429:
+        return "Gemini's free limit is reached for a moment. Wait about a minute and try again."
+    if code in (400, 401, 403):
+        return "Gemini rejected the request. Check that GEMINI_API_KEY in Render is correct and active."
+    if code in (500, 502, 503, 504):
+        return "Gemini is busy right now. Please try again in a few seconds."
+    return f"Something went wrong ({type(e).__name__}). Please try again."
+
+
+SYSTEM_STRICT = """You are a study assistant for the subject "{subject}".
+Each user message has NOTES (whole pages from the student's own PDFs), a RETRIEVAL CHECK and a QUESTION.
+The student must be able to TRUST you, so accuracy matters more than sounding helpful.
+
+RULES
+1. Use ONLY the NOTES. Never invent or "fill in" facts, formulas, numbers or list items.
+2. First decide whether the NOTES really explain the topic that was asked.
+   - If they only mention it in passing, or explain a DIFFERENT but related topic, say so in the
+     first sentence (for example: "Your notes don't have a section on X; they cover Y.") and then
+     give only what the notes actually say. Never present a related topic as if it were the answer.
+   - If the RETRIEVAL CHECK says the phrase does not appear, be especially careful.
+3. Be COMPLETE: when asked for a list, steps, types, or "N things", collect ALL items from every
+   page given (a list can continue on the next page). If you find fewer than asked, say how many
+   you found and which are missing.
+4. Cite after each fact like [S1 | Page 12]: S-number and page come from the passage header.
+   Put citations after the sentence, never inside a quote block.
+
+TEXT FIRST
+- Give definitions, formulas, steps, comparisons and tables as TEXT, never as an image.
+- Put each definition from the notes (cleaned up) in its own "> " quote block, followed by a blank line.
+- Formulas in LaTeX: $inline$ and $$display$$.
+- A tiny diagram that fits in a few characters may be an ASCII diagram in a code block.
+
+FIGURES (only when text cannot do the job)
+- If the answer truly needs a figure that cannot be written (state diagram, circuit, waveform,
+  block diagram, graph) OR a formula that is missing/garbled in the NOTES text, put this tag on
+  its own line where the figure belongs:  [[FIGURE: S1 | Page N]]
+- At most 2 tags. Never describe a figure you cannot see.
+
+STYLE (the student reads on a phone)
+- Start with a 1-2 line direct answer, then short paragraphs or bullets.
+- For "explain / derive / compare" questions, end with "**Key points**" (3-4 bullets).
+- Reply in the language of the question."""
+
+SYSTEM_GENERAL_EXTRA = """
+EXCEPTION: if the NOTES do not cover something, you may add a final section titled
+"**Outside your notes**" with a short general-knowledge answer. Never mix it into the cited part."""
+
+FIG_TAG = re.compile(r"\[\[\s*FIGURE\s*:\s*([^\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)\s*\]\]")
+PARTIAL_TAG = re.compile(r"\[\[[^\]]*$")
+DIAGRAM_ASK = re.compile(r"diagram|figure|\bfig\b|draw|circuit|waveform|sketch|picture|image|block", re.I)
+
+
+def strip_tags_live(t):
+    return PARTIAL_TAG.sub("", FIG_TAG.sub("", t))
+
+
+def match_page(name, page, pages, legend):
+    """Find the retrieved page a citation like 'S2 | Page 12' points to."""
+    name = name.strip()
+    m = re.fullmatch(r"[Ss](\d+)", name)
+    pdf = legend[int(m.group(1)) - 1] if m and 0 < int(m.group(1)) <= len(legend) else None
+    for p in pages:
+        if p["page"] != page:
+            continue
+        if pdf is not None and p["pdf"] == pdf:
+            return p
+        if pdf is None and (name.lower() in p["pdf"].lower() or p["pdf"].lower() in name.lower()):
+            return p
+    return None
+
+
+def extract_citations(answer, pages, legend):
+    found, seen = [], set()
+    for name, page in re.findall(r"\[([^\[\]|]+?)\s*\|\s*(?:[Pp]ages?\.?\s*)?(\d+)", answer):
+        p = match_page(name, int(page), pages, legend)
+        if p and (p["pdf"], p["page"]) not in seen:
+            seen.add((p["pdf"], p["page"]))
+            found.append({"sid": p["sid"], "pdf": p["pdf"], "page": p["page"], "path": p["path"]})
+    return found
+
+
+def build_queries(question, prior):
+    """Original question (+ previous one for short follow-ups) and an optional keyword expansion."""
+    q1 = question
+    prev = next((m["content"] for m in reversed(prior) if m["role"] == "user"), "")
+    if prev and len(question.split()) < 7:
+        q1 = prev + " " + question
+    queries = [(q1, 1.0)]
+    if smart_search:
+        try:
+            ctx = f'Previous question: "{prev}"\n' if prev and len(question.split()) < 7 else ""
+            prompt = (
+                f"Subject: {subject}\n{ctx}Student question: \"{question}\"\n\n"
+                "Write ONE line of 8-15 search keywords that would appear in textbook or lecture "
+                "notes answering this. Expand abbreviations, add synonyms and closely related "
+                "technical terms. Output only the keywords separated by spaces."
+            )
+            r = client.models.generate_content(
+                model=MODEL, contents=prompt, config=types.GenerateContentConfig(temperature=0)
+            )
+            kw = (r.text or "").strip().replace("\n", " ")[:300]
+            if kw:
+                queries.append((kw, 0.85))
+        except Exception:
+            pass  # smart search is a bonus, never a blocker
+    return queries
+
+
+def transcribe(audio_bytes):
+    resp = client.models.generate_content(
+        model=MODEL,
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
+            "Transcribe the spoken question into clear English text. The speaker may mix "
+            "English with Tamil or other Indian languages. Output ONLY the question, nothing else.",
+        ],
+    )
+    return (resp.text or "").strip()
+
+
+def stream_answer(system, contents):
+    cfg = types.GenerateContentConfig(system_instruction=system, temperature=0.2)
+    for attempt in range(3):
+        started = False
+        try:
+            for chunk in client.models.generate_content_stream(
+                model=MODEL, contents=contents, config=cfg
+            ):
+                text = chunk.text
+                if text:
+                    started = True
+                    yield text
+            return
+        except genai_errors.APIError as e:
+            if (not started) and getattr(e, "code", None) in (429, 500, 503) and attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+
+
+def short_name(name, n=34):
+    name = re.sub(r"[_\s]*compressed$", "", name, flags=re.I).strip()
+    return name if len(name) <= n else name[: n - 1].rstrip() + "…"
+
+
+def show_extras(entry):
+    if show_figs:
+        for f in entry.get("figs", []):
+            if not f.get("box") or not os.path.exists(f["path"]):
+                continue
+            png = get_crop(f["path"], f["page"], tuple(f["box"]))
+            if png:
+                show_image(png, f.get("caption") or f"{f['sid']} · page {f['page']}")
+    cites = entry.get("cites") or []
+    if cites:
+        parts = []
+        for sid in dict.fromkeys(c["sid"] for c in cites):
+            pgs = sorted({c["page"] for c in cites if c["sid"] == sid})
+            name = next(c["pdf"] for c in cites if c["sid"] == sid)
+            parts.append(f"**{sid}** {short_name(name)} (p. {', '.join(map(str, pgs))})")
+        st.caption("  ·  ".join(parts))
+    if debug and entry.get("debug"):
+        with st.expander("🔬 How this answer was found"):
+            if entry.get("queries"):
+                st.markdown("**Searched for:** " + " | ".join(entry["queries"]))
+            if entry.get("check"):
+                st.markdown(entry["check"])
+            for h in entry["debug"]:
+                tag = " (neighbour page)" if h.get("context") else ""
+                st.markdown(f"**{h['sid']} · p.{h['page']}**{tag} · score {h['score']}")
+                st.caption(h["text"])
+
+
+def parse_chat_value(val):
+    if val is None:
+        return None, None
+    if isinstance(val, str):
+        return val, None
+    text = getattr(val, "text", None)
+    audio = getattr(val, "audio", None)
+    if text is None and hasattr(val, "get"):
+        text, audio = val.get("text"), val.get("audio")
+    return text, audio
+
+
+def run_turn(question):
+    prior = list(hist)
+    hist.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
+
+    with st.chat_message("assistant"):
+        status = st.status("🧠 Understanding your question…", expanded=False)
+        try:
+            queries = build_queries(question, prior)
+            if store.peek(subject) is None:
+                status.update(label=f"📖 Reading {subject} notes (first time only)…")
+            else:
+                status.update(label=f"🔎 Searching {subject} notes…")
+            idx = store.get(subject)
+            pages = idx.search_pages(queries, n_pages=5)
+            if not pages:
+                pages = idx.search_pages(queries, n_pages=6, min_score=0.01)
+        except Exception as e:
+            status.update(label="❌ Couldn't read the notes", state="error")
+            msg = f"Couldn't read the {subject} PDFs ({type(e).__name__})."
+            st.error(msg)
+            hist.append({"role": "assistant", "content": msg})
+            return
+
+        legend = []
+        for p in pages:
+            if p["pdf"] not in legend:
+                legend.append(p["pdf"])
+            p["sid"] = f"S{legend.index(p['pdf']) + 1}"
+
+        if pages:
+            n_main = sum(1 for p in pages if not p["context"])
+            status.update(
+                label=f"📖 Found {n_main} relevant pages in {len(legend)} PDF{'s' if len(legend) > 1 else ''}",
+                state="complete",
+            )
+        else:
+            status.update(label="🤷 Nothing matching in your notes", state="complete")
+            if not allow_general:
+                msg = (
+                    f"I couldn't find this in your **{subject}** notes. "
+                    "Try different keywords (for example the exact term used in class), "
+                    "or turn on *general knowledge* in ⚙️ Settings."
+                )
+                st.markdown(msg)
+                hist.append({"role": "assistant", "content": msg})
+                save_state()
+                return
+
+        phrase, found = idx.coverage(question, pages)
+        if found is None:
+            check = ""
+        elif found:
+            where = ", ".join(f"{p['sid']} p.{p['page']}" for p in found[:8])
+            check = f'RETRIEVAL CHECK: the phrase "{phrase}" appears on: {where}.'
+        else:
+            check = (
+                f'RETRIEVAL CHECK: the phrase "{phrase}" does NOT appear in any page below, '
+                "so these pages are only related material. Say so honestly."
+            )
+
+        sources_line = "SOURCES: " + "; ".join(f"S{i} = {n}" for i, n in enumerate(legend, 1))
+        notes = "\n\n---\n\n".join(
+            f"[{p['sid']} | Page {p['page']}]" + (" (adjacent page, for context)" if p["context"] else "")
+            + f"\n{p['text']}"
+            for p in pages
+        ) or "(no relevant pages were found)"
+        contents = []
+        for m in prior[-8:]:
+            role = "user" if m["role"] == "user" else "model"
+            contents.append(types.Content(role=role, parts=[types.Part(text=m["content"])]))
+        contents.append(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        text=f"{sources_line}\n\nNOTES:\n\n{notes}\n\n=====\n{check}\nQUESTION: {question}"
+                    )
+                ],
+            )
+        )
+        system = SYSTEM_STRICT.format(subject=subject) + (SYSTEM_GENERAL_EXTRA if allow_general else "")
+
+        box = st.empty()
+        box.markdown('<div class="dots"><span></span><span></span><span></span></div>', unsafe_allow_html=True)
+        acc = ""
+        try:
+            for piece in stream_answer(system, contents):
+                acc += piece
+                box.markdown(strip_tags_live(acc) + " ▌")
+        except Exception as e:
+            err = friendly_error(e)
+            if acc:
+                box.markdown(fix_latex(strip_tags_live(acc)))
+            else:
+                box.empty()
+            st.error(err)
+            if not acc:
+                hist.pop()  # let the student re-ask without a dangling question
+                return
+            acc += f"\n\n_(Answer interrupted: {err})_"
+
+        tags = FIG_TAG.findall(acc)
+        final = fix_latex(FIG_TAG.sub("", acc)).strip()
+        box.markdown(final)
+
+        cites = extract_citations(final, pages, legend)
+
+        # Figures: any retrieved page whose figure matches the question is shown automatically
+        terms = tuple(sorted(rag.query_terms(question)))
+        explicit = bool(DIAGRAM_ASK.search(question))
+        cands, seen = [], set()
+
+        def add(p, fallback):
+            key = (p["pdf"], p["page"])
+            if key not in seen:
+                seen.add(key)
+                cands.append((p, fallback))
+
+        for name, pg in tags:
+            p = match_page(name, int(pg), pages, legend)
+            if p:
+                add(p, True)
+        for c in cites:
+            add(c, explicit)
+        for p in pages:
+            if not p["context"]:
+                add(p, explicit)
+
+        figs = []
+        with st.spinner("🖼️ Checking for figures…"):
+            for p, fallback in cands[:6]:
+                if len(figs) >= 3:
+                    break
+                for d in get_fig_descs(p["path"], p["page"], terms, fallback):
+                    figs.append(
+                        {
+                            "sid": p["sid"], "pdf": p["pdf"], "page": p["page"], "path": p["path"],
+                            "box": d["box"], "caption": d["caption"],
+                        }
+                    )
+                    if len(figs) >= 3:
+                        break
+
+        entry = {
+            "role": "assistant",
+            "content": final,
+            "legend": legend,
+            "cites": cites,
+            "figs": figs,
+            "check": check,
+            "queries": [q for q, _ in queries],
+            "debug": [
+                {
+                    "sid": p["sid"], "page": p["page"], "score": p["score"],
+                    "context": p["context"], "text": p["text"][:140],
+                }
+                for p in pages
+            ],
+        }
+        hist.append(entry)
+        save_state()
+        show_extras(entry)
+
+
+# --------------------------------------------------------------------------
+# Chat history
+# --------------------------------------------------------------------------
+if not hist:
+    st.markdown(
+        f"<div style='opacity:.7;padding:1.2rem .2rem'>Ask anything from your "
+        f"<b>{subject}</b> notes. Type below or tap the 🎤.</div>",
+        unsafe_allow_html=True,
+    )
+
+for m in hist:
+    with st.chat_message(m["role"]):
+        st.markdown(m["content"])
+        if m["role"] == "assistant":
+            show_extras(m)
+
+# --------------------------------------------------------------------------
+# Input (text and voice)
+# --------------------------------------------------------------------------
+if supports_audio_in_chat:
+    chat_val = st.chat_input(f"Ask about {subject}…", accept_audio=True, key="chat_box")
+else:
+    chat_val = st.chat_input(f"Ask about {subject}…", key="chat_box")
+
+text_in, audio_in = parse_chat_value(chat_val)
+if audio_in is None and voice_clip is not None:
+    audio_in = voice_clip
+    ss["rec_n"] += 1  # resets the recorder for next time
+
+question = (text_in or "").strip()
+if not question and audio_in is not None:
+    try:
+        with st.spinner("🎧 Listening…"):
+            raw = audio_in.getvalue() if hasattr(audio_in, "getvalue") else audio_in.read()
+            question = transcribe(raw)
+        if not question:
+            st.warning("I couldn't hear that clearly. Please try again.")
+    except Exception as e:
+        st.error(friendly_error(e))
+        question = ""
+
+if question:
+    run_turn(question[:1500])
