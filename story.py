@@ -1,11 +1,14 @@
 """Turns commits into a step-by-step story WITHOUT any AI call, so it is instant:
 steps (boxes), phases (colored groups), flowchart text, file table."""
+import html
 import textwrap
 from collections import Counter
 from datetime import datetime, timezone
 
 CLUSTER_COLORS = ["#f1f5f9", "#fef9c3", "#f3e8ff", "#ffedd5", "#dcfce7", "#e0f2fe"]
-GREEN, BLUE, RED = "#86efac", "#93c5fd", "#fca5a5"
+GREEN = ("#d1fae5", "#6ee7b7", "#059669")   # light, strong, border
+BLUE = ("#dbeafe", "#93c5fd", "#2563eb")
+RED = ("#fee2e2", "#fca5a5", "#dc2626")
 MIN_DT = datetime.min.replace(tzinfo=timezone.utc)
 
 
@@ -125,19 +128,21 @@ def node_title(node, explain=None):
     return first if more == 0 else f"{first} (+{more} more)"
 
 
-def _esc(s):
-    return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+def _h(s):
+    """Escape text for a Graphviz HTML-like label."""
+    return html.escape(str(s), quote=True)
 
 
-def _wrap(text, width=30, lines=3):
+def _wrap(text, width=28, lines=3):
     parts = textwrap.wrap(text, width) or [""]
     if len(parts) > lines:
         parts = parts[:lines]
-        parts[-1] = parts[-1][:width - 1].rstrip() + "..."
+        parts[-1] = parts[-1][:width - 3].rstrip() + "..."
     return parts
 
 
-def _color(stats):
+def _colors(stats):
+    """(light, strong, border) colors: green = added, red = deleted, blue = changed."""
     if stats["files"] and stats["removed"] * 2 >= stats["files"]:
         return RED
     if stats["added"]:
@@ -145,46 +150,67 @@ def _color(stats):
     return BLUE
 
 
-def _label(node, explain):
+def _html_label(node, explain):
     s = node["stats"]
-    lines = [short_date(node)] + _wrap(node_title(node, explain))
-    tail = f"{s['files']} file{'' if s['files'] == 1 else 's'}, +{s['add']} / -{s['del']}"
+    num = int(node["id"][1:]) + 1
+    tail = f"{s['files']} file{'' if s['files'] == 1 else 's'} | +{s['add']} / -{s['del']}"
     if len(node["commits"]) > 1:
-        tail = f"{len(node['commits'])} commits, " + tail
-    lines.append(tail)
-    return "\\n".join(_esc(x) for x in lines)
+        tail = f"{len(node['commits'])} commits | " + tail
+    head = (f'<FONT POINT-SIZE="9" COLOR="#475569"><B>STEP {num}</B>'
+            f' | {_h(short_date(node).upper())}</FONT>')
+    title = "<BR/>".join(f"<B>{_h(line)}</B>" for line in _wrap(node_title(node, explain)))
+    meta = f'<FONT POINT-SIZE="9" COLOR="#334155">{_h(tail)}</FONT>'
+    return f"<{head}<BR/>{title}<BR/>{meta}>"
+
+
+def _phase_label(index, name):
+    top = f'<FONT POINT-SIZE="9" COLOR="#cbd5e1"><B>PHASE {index + 1}</B></FONT>'
+    if not name:
+        return f"<{top}>"
+    lines = "<BR/>".join(
+        f'<FONT COLOR="#ffffff"><B>{_h(x)}</B></FONT>' for x in _wrap(name, 26, 2)
+    )
+    return f"<{top}<BR/>{lines}>"
 
 
 def make_dot(nodes, phases, explain=None, names=None):
-    """Graphviz text for the flowchart: one box per step, arrows first -> last."""
+    """Graphviz text for the flowchart: one box per step, arrows first -> last.
+    Each phase gets its own header box inside the flow, so no arrow crosses a title."""
     by_id = {n["id"]: n for n in nodes}
     out = [
         "digraph G {",
-        'rankdir=TB; bgcolor="transparent"; nodesep=0.35; ranksep=0.45;',
+        'rankdir=TB; bgcolor="transparent"; nodesep=0.35; ranksep=0.5; pad=0.2;',
         'node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, '
-        'fontcolor="#1f2937", margin="0.14,0.08"];',
-        'edge [color="#9ca3af", penwidth=1.4, arrowsize=0.8];',
+        'fontcolor="#1f2937", margin="0.18,0.10", penwidth=1.4];',
+        'edge [color="#94a3b8", penwidth=1.8, arrowsize=0.9, arrowhead=vee];',
     ]
 
     def node_line(nid):
         n = by_id[nid]
-        return f'{nid} [label="{_label(n, explain)}", fillcolor="{_color(n["stats"])}"];'
+        light, strong, border = _colors(n["stats"])
+        return (f'{nid} [label={_html_label(n, explain)}, fillcolor="{light}:{strong}", '
+                f'gradientangle=90, color="{border}"];')
 
+    chain = []
     if len(phases) <= 1:
         out += [node_line(n["id"]) for n in nodes]
+        chain = [n["id"] for n in nodes]
     else:
         for pi, ph in enumerate(phases):
             name = names[pi] if names and pi < len(names) and names[pi] else ""
-            label = f"Phase {pi + 1}" + (f": {name}" if name else "")
+            hid = f"ph{pi}"
             out.append(
-                f'subgraph cluster_{pi} {{ label="{_esc(label)}"; labeljust="l"; '
-                f'style="rounded,filled"; color="#cbd5e1"; '
-                f'fillcolor="{CLUSTER_COLORS[pi % len(CLUSTER_COLORS)]}"; '
-                f'fontname="Helvetica-Bold"; fontsize=13; fontcolor="#1f2937";'
+                f'subgraph cluster_{pi} {{ style="rounded,filled"; color="#e2e8f0"; '
+                f'fillcolor="{CLUSTER_COLORS[pi % len(CLUSTER_COLORS)]}"; margin=16;'
+            )
+            out.append(
+                f'{hid} [label={_phase_label(pi, name)}, fillcolor="#1e293b:#334155", '
+                f'gradientangle=90, color="#0f172a", penwidth=1];'
             )
             out += [node_line(nid) for nid in ph["node_ids"]]
             out.append("}")
-    out += [f"{a['id']} -> {b['id']};" for a, b in zip(nodes, nodes[1:])]
+            chain += [hid] + ph["node_ids"]
+    out += [f"{a} -> {b};" for a, b in zip(chain, chain[1:])]
     out.append("}")
     return "\n".join(out)
 

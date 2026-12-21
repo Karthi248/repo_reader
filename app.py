@@ -30,6 +30,23 @@ ss.setdefault("messages", [])    # each: {"role", "content", "sources"}
 
 # ---------- Drawing helpers ----------
 
+def animation_css():
+    """Gentle motion: boxes fade in one after another, arrows flow, steps slide up."""
+    stagger = "\n".join(
+        f"g.node:nth-child({i}) {{ animation-delay: {i * 0.03:.2f}s; }}" for i in range(1, 91)
+    )
+    return f"""<style>
+@keyframes cs-fade {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
+@keyframes cs-flow {{ to {{ stroke-dashoffset: -28; }} }}
+@keyframes cs-rise {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: none; }} }}
+g.edge path {{ stroke-dasharray: 8 6; animation: cs-flow 1.4s linear infinite; }}
+g.node {{ animation: cs-fade 0.7s ease both; }}
+{stagger}
+div[data-testid="stExpander"] {{ animation: cs-rise 0.45s ease both; }}
+@media (prefers-reduced-motion: reduce) {{ g.edge path, g.node, div[data-testid="stExpander"] {{ animation: none; }} }}
+</style>"""
+
+
 def show_graph(dot):
     try:
         st.graphviz_chart(dot, width="stretch")
@@ -98,6 +115,7 @@ def show_sources(hits):
 
 
 # ---------- Load a repo ----------
+st.markdown(animation_css(), unsafe_allow_html=True)
 url = st.text_input("GitHub repo link", placeholder="https://github.com/owner/repo")
 fresh = st.checkbox("Fetch fresh data (ignore the saved copy)")
 pressed = st.button("Load repo", type="primary")
