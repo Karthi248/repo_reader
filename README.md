@@ -4,7 +4,7 @@ See how a project was built, not just how it looks today.
 
 Paste a public GitHub repo link and Repo Reader shows its journey from the first commit to the latest one as a step-by-step flowchart. Then ask your doubts and get answers linked to the real commits.
 
-🔗 Live demo: [add your Render link here]
+🔗 Live demo: https://study-rag-h174.onrender.com/
 
 Why I built this
 
