@@ -4,7 +4,7 @@
 
 Paste a public GitHub repo link and Repo Reader shows its journey from the first commit to the latest one as a step-by-step flowchart. Then ask your doubts and get answers linked to the real commits.
 
-🔗 **Live demo:** [add your Render link here]
+🔗 **Live demo:** https://study-rag-h174.onrender.com/
 
 <!-- To add screenshots: upload them to a "screenshots" folder, then remove this comment and the closing marker.
 ## Screenshots
